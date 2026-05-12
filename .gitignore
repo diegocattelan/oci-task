@@ -1,0 +1,9 @@
+.gradle/
+.intellijPlatform/
+build/
+out/
+*.iml
+.idea/
+
+.sandbox/
+.oci-task.properties

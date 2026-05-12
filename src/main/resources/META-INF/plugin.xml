@@ -1,0 +1,13 @@
+<idea-plugin>
+    <id>software.sunnyday.oci.task</id>
+    <name>OCI Task Connector</name>
+    <vendor email="cattelan.diego@gmail.com">Diego Cattelan</vendor>
+
+    <depends>com.intellij.modules.platform</depends>
+    <depends>com.intellij.tasks</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <tasks.repositoryType implementation="software.sunnyday.oci.task.OciTaskRepositoryType"/>
+        <postStartupActivity implementation="software.sunnyday.oci.task.OciTaskBootstrapStartupActivity"/>
+    </extensions>
+</idea-plugin>
