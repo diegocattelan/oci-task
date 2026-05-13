@@ -51,9 +51,37 @@ final class OciTaskClient {
               }
             }
             """;
+    private static final String MODULE_DETAIL_QUERY = """
+            query moduleDetail($module: String!, $relationId: Int, $relationValue: Int) {
+              moduleDetail(module: $module, relationId: $relationId, relationValue: $relationValue) {
+                customViews {
+                  mine {
+                    id
+                    label
+                    isDeletable
+                    isEditable
+                  }
+                  shared {
+                    id
+                    label
+                    isDeletable
+                    isEditable
+                  }
+                }
+              }
+            }
+            """;
     private static final String LOGIN_MUTATION = """
             mutation login($username: String!, $password: String!) {
               login(username: $username, password: $password) {
+                access_token
+                refresh_token
+              }
+            }
+            """;
+    private static final String REFRESH_TOKEN_MUTATION = """
+            mutation refreshToken($refreshToken: String!, $accessToken: String!) {
+              refreshToken(refresh_token: $refreshToken, access_token: $accessToken) {
                 access_token
                 refresh_token
               }
@@ -105,6 +133,7 @@ final class OciTaskClient {
     private final String username;
     private final String password;
     private String bearerToken;
+    private String refreshToken;
     private String currentUserId;
 
     OciTaskClient(String repositoryUrl, String username, String password) {
@@ -145,6 +174,24 @@ final class OciTaskClient {
                 .filter(issue -> id.equals(issue.id()))
                 .findFirst()
                 .orElse(null);
+    }
+
+    List<OciCustomView> customViews() throws IOException, InterruptedException {
+        JsonObject variables = new JsonObject();
+        variables.addProperty("module", config.module());
+
+        JsonObject payload = new JsonObject();
+        payload.addProperty("query", MODULE_DETAIL_QUERY);
+        payload.add("variables", variables);
+
+        JsonObject json = postGraphQL(payload, "moduleDetail");
+        JsonObject data = json.getAsJsonObject("data");
+        JsonObject moduleDetail = data == null ? null : data.getAsJsonObject("moduleDetail");
+        JsonObject customViews = moduleDetail == null ? null : moduleDetail.getAsJsonObject("customViews");
+        List<OciCustomView> result = new ArrayList<>();
+        appendCustomViews(result, customViews == null ? null : customViews.get("mine"));
+        appendCustomViews(result, customViews == null ? null : customViews.get("shared"));
+        return result;
     }
 
     void saveTime(String taskId, String timeSpent, String comment) throws IOException, InterruptedException {
@@ -224,32 +271,7 @@ final class OciTaskClient {
         payload.addProperty("query", RECORD_LIST_QUERY);
         payload.add("variables", variables);
 
-        HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(endpointUrl))
-                .timeout(Duration.ofSeconds(20))
-                .header("Accept", "application/json")
-                .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(GSON.toJson(payload), StandardCharsets.UTF_8));
-        String bearerToken = fetchBearerToken();
-        if (bearerToken != null && !bearerToken.isBlank()) {
-            request.header("X-Authorization", "Bearer " + bearerToken);
-            LOG.info("OCI Task recordList auth header attached: X-Authorization Bearer tokenLength=" + bearerToken.length());
-        } else {
-            LOG.info("OCI Task recordList auth header not attached");
-        }
-
-        HttpResponse<String> response = httpClient.send(request.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-        LOG.info("OCI Task recordList response: status=" + response.statusCode());
-        if (response.statusCode() < 200 || response.statusCode() >= 300) {
-            LOG.warn("OCI Task recordList HTTP error body: " + abbreviate(response.body()));
-            throw new IOException("GraphQL server returned HTTP " + response.statusCode() + ": " + response.body());
-        }
-
-        JsonObject json = parseJsonObject(response.body(), "GraphQL server from " + endpointUrl);
-        JsonElement errors = json.get("errors");
-        if (errors != null && errors.isJsonArray() && !errors.getAsJsonArray().isEmpty()) {
-            LOG.warn("OCI Task recordList GraphQL errors: " + errors);
-            throw new IOException(recordListError(errors));
-        }
+        JsonObject json = postGraphQL(payload, "recordList");
         JsonArray records = records(json.get("data"));
         LOG.info("OCI Task recordList parsed records=" + records.size());
         return json.getAsJsonObject("data");
@@ -261,29 +283,52 @@ final class OciTaskClient {
         payload.addProperty("query", RECORD_SAVE_MUTATION);
         payload.add("variables", variables);
 
+        postGraphQL(payload, "recordSave");
+    }
+
+    private JsonObject postGraphQL(JsonObject payload, String operation) throws IOException, InterruptedException {
+        return postGraphQL(payload, operation, true);
+    }
+
+    private JsonObject postGraphQL(JsonObject payload, String operation, boolean retryOnAuthFailure) throws IOException, InterruptedException {
         HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(endpointUrl))
                 .timeout(Duration.ofSeconds(20))
                 .header("Accept", "application/json")
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(GSON.toJson(payload), StandardCharsets.UTF_8));
-        String bearerToken = fetchBearerToken();
-        if (bearerToken != null && !bearerToken.isBlank()) {
-            request.header("X-Authorization", "Bearer " + bearerToken);
+        String token = fetchBearerToken();
+        if (token != null && !token.isBlank()) {
+            request.header("X-Authorization", "Bearer " + token);
+            LOG.info("OCI Task " + operation + " auth header attached: X-Authorization Bearer tokenLength=" + token.length());
+        } else {
+            LOG.info("OCI Task " + operation + " auth header not attached");
         }
 
         HttpResponse<String> response = httpClient.send(request.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-        LOG.info("OCI Task recordSave response: status=" + response.statusCode());
+        LOG.info("OCI Task " + operation + " response: status=" + response.statusCode());
+        if (isAuthHttpFailure(response.statusCode()) && retryOnAuthFailure && renewBearerToken()) {
+            LOG.info("OCI Task " + operation + " retrying after token renewal");
+            return postGraphQL(payload, operation, false);
+        }
         if (response.statusCode() < 200 || response.statusCode() >= 300) {
-            LOG.warn("OCI Task recordSave HTTP error body: " + abbreviate(response.body()));
-            throw new IOException("GraphQL recordSave returned HTTP " + response.statusCode() + ": " + response.body());
+            LOG.warn("OCI Task " + operation + " HTTP error body: " + abbreviate(response.body()));
+            throw new IOException("GraphQL " + operation + " returned HTTP " + response.statusCode() + ": " + response.body());
         }
 
-        JsonObject json = parseJsonObject(response.body(), "GraphQL recordSave");
+        JsonObject json = parseJsonObject(response.body(), "GraphQL " + operation);
         JsonElement errors = json.get("errors");
         if (errors != null && errors.isJsonArray() && !errors.getAsJsonArray().isEmpty()) {
-            LOG.warn("OCI Task recordSave GraphQL errors: " + errors);
-            throw new IOException("GraphQL recordSave errors: " + errors);
+            LOG.warn("OCI Task " + operation + " GraphQL errors: " + errors);
+            if (isAuthGraphQLError(errors) && retryOnAuthFailure && renewBearerToken()) {
+                LOG.info("OCI Task " + operation + " retrying after token renewal");
+                return postGraphQL(payload, operation, false);
+            }
+            if ("recordList".equals(operation)) {
+                throw new IOException(recordListError(errors));
+            }
+            throw new IOException("GraphQL " + operation + " errors: " + errors);
         }
+        return json;
     }
 
     private String fetchBearerToken() throws IOException, InterruptedException {
@@ -377,11 +422,78 @@ final class OciTaskClient {
         JsonObject data = json.getAsJsonObject("data");
         JsonObject login = data == null ? null : data.getAsJsonObject("login");
         String accessToken = login == null ? null : objectString(login, "access_token");
+        String newRefreshToken = login == null ? null : objectString(login, "refresh_token");
         if (accessToken == null || accessToken.isBlank()) {
             LOG.warn("OCI Task login response without access_token: " + abbreviate(response.body()));
             throw new IOException("GraphQL login response does not contain access_token: " + abbreviate(response.body()));
         }
+        refreshToken = newRefreshToken;
         LOG.info("OCI Task login succeeded");
+        return accessToken;
+    }
+
+    private boolean renewBearerToken() throws IOException, InterruptedException {
+        if (refreshToken != null && !refreshToken.isBlank() && bearerToken != null && !bearerToken.isBlank()) {
+            String refreshed = refreshBearerToken();
+            if (refreshed != null && !refreshed.isBlank()) {
+                bearerToken = refreshed;
+                currentUserId = null;
+                return true;
+            }
+        }
+
+        if (username != null && !username.isBlank()) {
+            LOG.info("OCI Task token refresh unavailable or failed; falling back to login mutation");
+            bearerToken = login();
+            currentUserId = null;
+            return bearerToken != null && !bearerToken.isBlank();
+        }
+
+        bearerToken = null;
+        currentUserId = null;
+        return false;
+    }
+
+    private String refreshBearerToken() throws IOException, InterruptedException {
+        JsonObject variables = new JsonObject();
+        variables.addProperty("refreshToken", refreshToken);
+        variables.addProperty("accessToken", bearerToken);
+
+        JsonObject payload = new JsonObject();
+        payload.addProperty("query", REFRESH_TOKEN_MUTATION);
+        payload.add("variables", variables);
+
+        HttpRequest request = HttpRequest.newBuilder(URI.create(endpointUrl))
+                .timeout(Duration.ofSeconds(20))
+                .header("Accept", "application/json")
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(GSON.toJson(payload), StandardCharsets.UTF_8))
+                .build();
+
+        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        LOG.info("OCI Task refreshToken response: status=" + response.statusCode());
+        if (response.statusCode() < 200 || response.statusCode() >= 300) {
+            LOG.warn("OCI Task refreshToken HTTP error body: " + abbreviate(response.body()));
+            return null;
+        }
+
+        JsonObject json = parseJsonObject(response.body(), "GraphQL refreshToken");
+        JsonElement errors = json.get("errors");
+        if (errors != null && errors.isJsonArray() && !errors.getAsJsonArray().isEmpty()) {
+            LOG.warn("OCI Task refreshToken GraphQL errors: " + errors);
+            return null;
+        }
+
+        JsonObject data = json.getAsJsonObject("data");
+        JsonObject refresh = data == null ? null : data.getAsJsonObject("refreshToken");
+        String accessToken = refresh == null ? null : objectString(refresh, "access_token");
+        String newRefreshToken = refresh == null ? null : objectString(refresh, "refresh_token");
+        if (accessToken == null || accessToken.isBlank()) {
+            LOG.warn("OCI Task refreshToken response without access_token: " + abbreviate(response.body()));
+            return null;
+        }
+        refreshToken = firstNonBlank(newRefreshToken, refreshToken);
+        LOG.info("OCI Task refreshToken succeeded");
         return accessToken;
     }
 
@@ -398,34 +510,14 @@ final class OciTaskClient {
         JsonObject payload = new JsonObject();
         payload.addProperty("query", CURRENT_USER_QUERY);
 
-        HttpRequest request = HttpRequest.newBuilder(URI.create(endpointUrl))
-                .timeout(Duration.ofSeconds(20))
-                .header("Accept", "application/json")
-                .header("Content-Type", "application/json")
-                .header("X-Authorization", "Bearer " + token)
-                .POST(HttpRequest.BodyPublishers.ofString(GSON.toJson(payload), StandardCharsets.UTF_8))
-                .build();
-
-        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-        LOG.info("OCI Task currentUser response: status=" + response.statusCode());
-        if (response.statusCode() < 200 || response.statusCode() >= 300) {
-            LOG.warn("OCI Task currentUser HTTP error body: " + abbreviate(response.body()));
-            throw new IOException("GraphQL currentUser returned HTTP " + response.statusCode() + ": " + response.body());
-        }
-
-        JsonObject json = parseJsonObject(response.body(), "GraphQL currentUser");
-        JsonElement errors = json.get("errors");
-        if (errors != null && errors.isJsonArray() && !errors.getAsJsonArray().isEmpty()) {
-            LOG.warn("OCI Task currentUser GraphQL errors: " + errors);
-            throw new IOException("GraphQL currentUser errors: " + errors);
-        }
+        JsonObject json = postGraphQL(payload, "currentUser");
 
         JsonObject data = json.getAsJsonObject("data");
         JsonObject currentUser = data == null ? null : data.getAsJsonObject("currentUser");
         currentUserId = currentUser == null ? null : objectString(currentUser, "id");
         if (currentUserId == null || currentUserId.isBlank()) {
-            LOG.warn("OCI Task currentUser response without id: " + abbreviate(response.body()));
-            throw new IOException("GraphQL currentUser response does not contain id: " + abbreviate(response.body()));
+            LOG.warn("OCI Task currentUser response without id: " + abbreviate(json.toString()));
+            throw new IOException("GraphQL currentUser response does not contain id: " + abbreviate(json.toString()));
         }
         LOG.info("OCI Task currentUser resolved id=" + currentUserId);
         return currentUserId;
@@ -472,6 +564,23 @@ final class OciTaskClient {
         }
         JsonElement records = recordList.get("records");
         return records != null && records.isJsonArray() ? records.getAsJsonArray() : new JsonArray();
+    }
+
+    private static void appendCustomViews(List<OciCustomView> result, JsonElement views) {
+        if (views == null || !views.isJsonArray()) {
+            return;
+        }
+        for (JsonElement element : views.getAsJsonArray()) {
+            if (!element.isJsonObject()) {
+                continue;
+            }
+            JsonObject view = element.getAsJsonObject();
+            String id = objectString(view, "id");
+            String label = objectString(view, "label");
+            if (id != null && !id.isBlank()) {
+                result.add(new OciCustomView(id, label));
+            }
+        }
     }
 
     private static Map<String, String> fields(JsonObject record) {
@@ -675,6 +784,22 @@ final class OciTaskClient {
 
     private static String normalize(String value) {
         return value == null ? "" : value.trim().toLowerCase(Locale.ROOT);
+    }
+
+    private static boolean isAuthHttpFailure(int statusCode) {
+        return statusCode == 401 || statusCode == 403;
+    }
+
+    private static boolean isAuthGraphQLError(JsonElement errors) {
+        String text = normalize(errors.toString());
+        return text.contains("token")
+                || text.contains("jwt")
+                || text.contains("auth")
+                || text.contains("unauthorized")
+                || text.contains("forbidden")
+                || text.contains("expired")
+                || text.contains("scad")
+                || text.contains("accesso negato");
     }
 
     private record Config(

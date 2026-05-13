@@ -5,14 +5,11 @@ Tasks and Contexts integration.
 
 ## GraphQL contract
 
-The connector uses the same `recordList` GraphQL query used by the Vue component in:
-
-```text
-/Users/diegocattelan/IdeaProjects/vue-components/modules/VueComponents/components/commons/schemas/recordList.query.ts
-```
+The connector uses the same `recordList` GraphQL query used by the Vue components.
 
 Configure the repository URL as the GraphQL endpoint. Optional connector settings can
-be passed in the URL fragment, so they are not sent to the server as HTTP query params.
+be configured from the server setup UI. They can also be passed in the URL fragment,
+so they are not sent to the server as HTTP query params.
 
 ```text
 https://crm.opencrmitalia.com/public/graphql/index.php#module=HelpDesk&idField=ticket_no&summaryField=ticket_title&stateField=ticketstatus

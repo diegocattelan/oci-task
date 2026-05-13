@@ -3,8 +3,8 @@ plugins {
     id("org.jetbrains.intellij.platform") version "2.14.0"
 }
 
-group = "it.cattelan.oci.task"
-version = "0.1.0"
+group = "software.sunnydays.oci.task"
+version = "0.1.3"
 
 repositories {
     mavenCentral()
